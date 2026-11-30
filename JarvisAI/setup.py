@@ -75,8 +75,18 @@ def main() -> None:
     _check_python()
 
     # requirements.txt filters OS-specific extras by itself via pip markers.
-    _run("Installing Python dependencies (OS-specific extras auto-filtered)…",
-         [sys.executable, "-m", "pip", "install", "-r", "requirements.txt"])
+    pip_cmd = [sys.executable, "-m", "pip", "install", "-r", "requirements.txt"]
+    try:
+        _run("Installing Python dependencies (OS-specific extras auto-filtered)…", pip_cmd)
+    except subprocess.CalledProcessError:
+        # The most common cause on Windows is a locked or unreadable file in
+        # pip's shared cache (%LOCALAPPDATA%\pip\cache) — left by an earlier
+        # install, another user account, or held open by antivirus — which
+        # shows up as "[Errno 13] Permission denied". Retrying without the
+        # cache downloads fresh copies and sidesteps it entirely.
+        print("\n⚠️  pip failed — retrying once without pip's download cache…")
+        _run("Installing Python dependencies (no cache)…",
+             pip_cmd + ["--no-cache-dir"])
 
     # Chromium covers Chrome/Edge/Opera/Brave/Vivaldi; Firefox for Firefox.
     # (Safari automation additionally needs: python -m playwright install webkit)
