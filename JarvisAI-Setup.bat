@@ -1,18 +1,19 @@
 @echo off
-setlocal EnableExtensions
+setlocal EnableExtensions DisableDelayedExpansion
 title JARVIS AI - Setup
 REM ================================================================
 REM  JARVIS AI - one-file setup
-REM  Double-click this file on any Windows PC. It downloads the latest
-REM  JARVIS from GitHub, installs everything and puts a "JARVIS AI"
-REM  shortcut on the desktop. Run it again later to UPDATE - your API
-REM  keys, saved chats and memory are kept.
+REM  Double-click on any Windows 10/11 PC. Downloads the latest JARVIS
+REM  from GitHub, installs Python if needed, installs everything and
+REM  puts a "JARVIS AI" shortcut on the desktop. Run again to UPDATE -
+REM  API keys, saved chats and memory are kept.
 REM ================================================================
 set "REPO=Anusha652102/jarvis-ai"
 set "BRANCH=main"
 set "DEST=%USERPROFILE%\JarvisAI"
 set "WORK=%TEMP%\jarvis-ai-setup-%RANDOM%%RANDOM%"
 set "ZIP=%WORK%\jarvis.zip"
+set "URL=https://github.com/%REPO%/archive/refs/heads/%BRANCH%.zip"
 
 echo ============================================================
 echo   JARVIS AI - Setup
@@ -20,25 +21,37 @@ echo   Install folder: %DEST%
 echo ============================================================
 echo.
 
+REM A running JARVIS keeps its files locked; ask the user to close it.
+tasklist /v /fi "imagename eq python.exe" 2>nul | find /i "JARVIS" >nul
+if not errorlevel 1 (
+    echo [!] JARVIS seems to be running. Close the JARVIS window first,
+    echo     then press any key to continue.
+    pause >nul
+)
+
 mkdir "%WORK%" >nul 2>&1
 
 echo [1/3] Downloading the latest JARVIS from GitHub ...
-powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "$ProgressPreference='SilentlyContinue';" ^
-  "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;" ^
-  "try { Invoke-WebRequest -UseBasicParsing -Uri 'https://github.com/%REPO%/archive/refs/heads/%BRANCH%.zip' -OutFile '%ZIP%'; exit 0 } catch { Write-Host $_.Exception.Message; exit 1 }"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; try { Invoke-WebRequest -UseBasicParsing -Uri $env:URL -OutFile $env:ZIP; exit 0 } catch { Write-Host $_.Exception.Message; exit 1 }"
+if not errorlevel 1 goto :downloaded
+echo [..] Trying a second download method ...
+curl.exe -L --fail --retry 3 -o "%ZIP%" "%URL%"
 if errorlevel 1 (
-    echo.
     echo [X] Download failed. Check the internet connection and try again.
     goto :fail
 )
+:downloaded
 
 echo [2/3] Unpacking ...
-powershell -NoProfile -ExecutionPolicy Bypass -Command ^
-  "try { Expand-Archive -Force -LiteralPath '%ZIP%' -DestinationPath '%WORK%\src'; exit 0 } catch { Write-Host $_.Exception.Message; exit 1 }"
+powershell -NoProfile -ExecutionPolicy Bypass -Command "try { Expand-Archive -Force -LiteralPath $env:ZIP -DestinationPath (Join-Path $env:WORK 'src'); exit 0 } catch { Write-Host $_.Exception.Message; exit 1 }"
 if errorlevel 1 (
-    echo [X] Could not unpack the download.
-    goto :fail
+    echo [..] Trying tar instead ...
+    mkdir "%WORK%\src" >nul 2>&1
+    tar -xf "%ZIP%" -C "%WORK%\src"
+    if errorlevel 1 (
+        echo [X] Could not unpack the download.
+        goto :fail
+    )
 )
 
 set "SRC="
@@ -51,12 +64,12 @@ if not defined SRC (
 )
 
 echo [3/3] Copying files to %DEST% ...
-REM /E copies everything; without /MIR nothing that exists only in the
-REM install folder is deleted, so api_keys.json, chats, memory and the
-REM .venv from an earlier install are all kept.
-robocopy "%SRC%" "%DEST%" /E /NFL /NDL /NJH /NJS /NP /R:2 /W:2 >nul
+REM /E without /MIR: files that exist only in the install folder (API keys,
+REM chats, memory, .venv) are never deleted.
+robocopy "%SRC%" "%DEST%" /E /NFL /NDL /NJH /NJS /NP /R:3 /W:2 >nul
 if errorlevel 8 (
-    echo [X] Copy failed. Close JARVIS if it is running and try again.
+    echo [X] Copy failed. Close JARVIS and any open file from
+    echo     %DEST%, then run this setup again.
     goto :fail
 )
 rmdir /s /q "%WORK%" >nul 2>&1
