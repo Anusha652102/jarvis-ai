@@ -1504,16 +1504,15 @@ class JarvisLive:
 
     def _on_text_command(self, text: str):
         if not self._loop or not self.session:
+            self.ui.write_log("SYS: Still connecting to Gemini — send that again in a few seconds.")
             return
         # Respect wake-word sleep: a typed command must not be answered while
         # asleep either (the sleep gate is not just for the mic). Wake first with
         # "Hey Jarvis" or the WAKE NOW button.
         if not self._awake:
-            wake_hint = "clap twice or tap WAKE NOW"
-            if self._wake_enabled:
-                wake_hint = "say 'Hey Jarvis', " + wake_hint
-            self.ui.write_log(f"SYS: I'm asleep — {wake_hint} first.")
-            return
+            # Typing is a deliberate action at the keyboard, exactly like a
+            # paired-phone command: wake up and answer instead of refusing.
+            self.wake(reason="typed command")
         security.mark_user_turn_started(voice_verified=True)
         with self._voice_id_audio_lock:
             self._voice_id_turn_audio = b""
