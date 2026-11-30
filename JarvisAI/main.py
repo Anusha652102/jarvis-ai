@@ -963,7 +963,9 @@ class JarvisLive:
         self._awake            = False
         self._wake_detector: WakeWordDetector | None = None
         self._clap_detector: DoubleClapDetector | None = None
-        self._wake_sleep_timeout = WAKE_SLEEP_TIMEOUT
+        self._wake_sleep_timeout = self._load_auto_sleep_seconds()
+        self._connect_count = 0
+        self._go_away_pending = False
 
         # Restore the saved push-to-talk preference. Doing it here rather than
         # in __init__ means the hotkey thread only exists once there is a
@@ -1091,6 +1093,17 @@ class JarvisLive:
             f"SYS: Sleeping — {reason}. {wake_methods} to wake me."
         )
 
+    @staticmethod
+    def _load_auto_sleep_seconds() -> float:
+        """config/api_keys.json "auto_sleep_minutes": minutes of silence before
+        JARVIS goes to sleep. Default 10; 0 means never sleep on its own."""
+        try:
+            cfg = json.loads(API_CONFIG_PATH.read_text(encoding="utf-8"))
+            minutes = float(cfg.get("auto_sleep_minutes", 10))
+        except Exception:
+            minutes = 10.0
+        return 0.0 if minutes <= 0 else max(1.0, minutes) * 60.0
+
     async def _run_sleep_watch(self) -> None:
         """Auto-sleep after inactivity; clap wake remains available in standby."""
         while True:
@@ -1107,8 +1120,14 @@ class JarvisLive:
             if (speaking or self._assistant_turn_pending
                     or self._briefing_active or self._interrupted):
                 continue
+            # Never fall asleep while background tasks are still working.
+            if self._tasks.running_count() or self._task_notices:
+                continue
+            if not self._wake_sleep_timeout:
+                continue
             if (time.monotonic() - self._last_user_speech) > self._wake_sleep_timeout:
-                self.sleep(reason="no speech for 2 minutes")
+                mins = int(round(self._wake_sleep_timeout / 60))
+                self.sleep(reason=f"no speech for {mins} minute{'s' if mins != 1 else ''}")
 
     # ── Wake word: UI callbacks (called from the Qt thread) ──────────────────
 
@@ -1270,10 +1289,11 @@ class JarvisLive:
         self._reconnect_event.clear()
         keep   = self._reconnect_keep
         reason = getattr(self, "_reconnect_reason", "") or "settings"
-        self.ui.write_log(
-            f"SYS: Applying {reason} — reconnecting"
-            + ("..." if keep else " (starting a fresh conversation)...")
-        )
+        if reason != "session refresh":
+            self.ui.write_log(
+                f"SYS: Applying {reason} — reconnecting"
+                + ("..." if keep else " (starting a fresh conversation)...")
+            )
         raise _ReconnectSignal(keep_context=keep)
 
     def _make_remote_key(self):
@@ -2015,6 +2035,21 @@ class JarvisLive:
             t.add_done_callback(self._bg_handles.discard)
         if task.get("status") != "cancelled":
             self._task_notices.append(task)
+
+    async def _refresh_on_go_away(self) -> None:
+        """Session-scoped: after a go_away, reconnect between turns, keeping
+        the conversation through the session-resumption handle."""
+        self._go_away_pending = False
+        while not self._shutdown_requested:
+            await asyncio.sleep(0.5)
+            if not self._go_away_pending:
+                continue
+            with self._speaking_lock:
+                speaking = self._is_speaking
+            if speaking or self._assistant_turn_pending or self._tool_call_tasks:
+                continue
+            self.request_reconnect(keep_context=True, reason="session refresh")
+            return
 
     async def _deliver_task_notices(self) -> None:
         """Session-scoped: hand finished-task results to the model when it is
@@ -2876,6 +2911,14 @@ class JarvisLive:
                             if self._resume_handle is None:
                                 print("[JARVIS] 🔗 Session resumption armed")
                             self._resume_handle = _sru.new_handle
+
+                    # The server closes every Live connection after a while
+                    # and warns first with go_away. Reconnecting ourselves at
+                    # the next quiet moment (with the resume handle) avoids
+                    # being cut off in the middle of a sentence.
+                    if getattr(response, "go_away", None) is not None and not self._go_away_pending:
+                        self._go_away_pending = True
+                        print("[JARVIS] Server go_away received — will refresh the session when quiet.")
 
                     sc = response.server_content
                     _early_transcript = getattr(
@@ -4097,6 +4140,9 @@ class JarvisLive:
                     self._briefing_task        = None
 
                     print("[JARVIS] Connected.")
+                    self._connect_count += 1
+                    _first_connect = self._connect_count == 1
+                    _quiet_log = (lambda _m: None) if not _first_connect else self.ui.write_log
                     if _resumed_with:
                         # The server restored its own in-flight turn; do not
                         # also replay the local fallback copy.
@@ -4104,7 +4150,7 @@ class JarvisLive:
                         # Say it plainly: the difference between "it reconnected"
                         # and "it reconnected and still knows what we were doing"
                         # is the whole point, and it is invisible otherwise.
-                        self.ui.write_log("SYS: Reconnected — conversation restored.")
+                        print("[JARVIS] Reconnected — conversation restored.")
 
                     # Keep the current awake/sleeping state across a session
                     # rebuild. Only __init__ chooses the initial state; forcing
@@ -4115,51 +4161,51 @@ class JarvisLive:
                         _wake_interrupt_ready = self._ensure_wake_detector()
                         if self._awake:
                             self.ui.set_state("LISTENING")
-                            self.ui.write_log(
+                            _quiet_log(
                                 "SYS: JARVIS reconnected — awake and listening."
                             )
                         else:
                             self.ui.set_state("SLEEPING")
-                            self.ui.write_log(
+                            _quiet_log(
                                 "SYS: JARVIS online — sleeping. Say 'Hey Jarvis', "
                                 "clap twice, or tap WAKE NOW to wake me."
                             )
                         if self._clap_detector and self._clap_detector.ready:
-                            self.ui.write_log("SYS: Two-clap wake is listening locally.")
+                            _quiet_log("SYS: Two-clap wake is listening locally.")
                         if _wake_interrupt_ready:
-                            self.ui.write_log(
+                            _quiet_log(
                                 "SYS: Voice interruption ready while JARVIS is speaking."
                             )
                         else:
-                            self.ui.write_log(
+                            _quiet_log(
                                 "SYS: Wake detector failed to start; voice interruption unavailable."
                             )
                     else:
                         self.ui.set_state("LISTENING" if self._awake else "SLEEPING")
                         if self._awake:
-                            self.ui.write_log(
+                            _quiet_log(
                                 "SYS: JARVIS reconnected — awake and listening."
                             )
                         else:
-                            self.ui.write_log(
+                            _quiet_log(
                                 "SYS: JARVIS online — sleeping. Clap twice or tap WAKE NOW to wake me."
                             )
                         if self._clap_detector and self._clap_detector.ready:
-                            self.ui.write_log("SYS: Two-clap wake is listening locally.")
+                            _quiet_log("SYS: Two-clap wake is listening locally.")
                         # Load the local wake model for phrase-only barge-in
                         # when the model was previously installed. Do not
                         # download anything automatically or stream mic audio.
                         if wake_is_ready():
                             if self._ensure_wake_detector():
-                                self.ui.write_log(
+                                _quiet_log(
                                     "SYS: Voice interruption ready — say 'Hey Jarvis' while I speak."
                                 )
                             else:
-                                self.ui.write_log(
+                                _quiet_log(
                                     "SYS: Voice interruption could not start; check the Wake Word error above."
                                 )
                         else:
-                            self.ui.write_log(
+                            _quiet_log(
                                 "SYS: Voice interruption unavailable — install the local 'Hey Jarvis' model in Wake Word settings."
                             )
 
@@ -4190,6 +4236,7 @@ class JarvisLive:
                         "sleep watch", self._run_sleep_watch, _stop))
                     tg.create_task(_crash_guard.supervise(
                         "task notices", self._deliver_task_notices, _stop))
+                    tg.create_task(self._refresh_on_go_away())
                     _crash_guard.heartbeat.set_state("connected")
                     if self._chat_switch_announce:
                         _title = self._chat_switch_announce
